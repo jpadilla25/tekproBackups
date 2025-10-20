@@ -1,0 +1,16 @@
+# Requirements for legacy build (Windows 7 / Server 2008 R2) using Python 3.8
+# Tip: create and use a separate venv (e.g., venv38)
+
+customtkinter==5.2.0
+Pillow==10.4.0
+pyzipper==0.3.6
+humanize==4.9.0
+winotify==1.1.0
+# PyInstaller pinned to last Win7-compatible major (use 4.10 in the venv)
+# We do NOT install it from here to avoid conflicts; install separately in build script.
+schedule==1.2.1
+requests==2.31.0
+apscheduler==3.9.1
+pytz==2023.3
+pystray==0.19.5
+psutil==5.9.8

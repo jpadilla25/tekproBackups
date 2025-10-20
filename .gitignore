@@ -1,0 +1,57 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+venv/
+venv38/
+env/
+ENV/
+
+# Build and distribution
+build/
+build_legacy/
+dist/
+dist_legacy/
+*.egg-info/
+*.egg
+
+# PyInstaller
+*.spec
+
+# Logs
+*.log
+uploader.log
+
+# Temporary files
+tmp/
+*.tmp
+query
+
+# Backups directory (if contains sensitive data)
+backups/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Output
+Output/
+
+# Dependencies
+dependencies/
+
+# Compatibility
+compat/
+service/
+services/

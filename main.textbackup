@@ -1,0 +1,1662 @@
+# ui/main_window.py
+import os
+import shutil
+import threading
+from pathlib import Path
+from datetime import datetime
+import subprocess, zipfile, time
+
+import customtkinter as ctk
+from tkinter import filedialog
+from PIL import Image
+
+# humanize opcional (fallback incluido)
+try:
+    import humanize
+    def naturalsize(b: int) -> str:
+        return humanize.naturalsize(b, binary=True)
+except Exception:
+    def naturalsize(b: int) -> str:
+        for unit in ["B", "KiB", "MiB", "GiB", "TiB"]:
+            if b < 1024.0:
+                return f"{b:3.1f} {unit}"
+            b /= 1024.0
+        return f"{b:.1f} PiB"
+
+from core.backup import zip_folder, count_files_and_size
+from core.config import AppConfig
+from core.lab import DEFAULT_LAB_DIR, CTRL_FILENAME, detect_license_in_dir
+from core.scheduler import BackupScheduler, ScheduleConfig
+from ui.schedule_panel import SchedulePanel
+from services.tray import TrayManager
+from ui.theme import Theme, apply_theme  # tema claro
+from ui.settings_panel import SettingsPanel  # <<< nuevo
+
+LOGO_PATH = Path.cwd() / "assets" / "logo.png"
+ICON_PATH = Path.cwd() / "assets" / "icon.ico"   # icono del tray
+DB_DUMP_FILENAME = "tekpro.sql"
+
+# Password fijo solicitado (MD5 de 'tekpro')
+ZIP_PASSWORD = "cb6ddab72db091f96eb78fb4042523ec"
+
+
+class BackupApp(ctk.CTk):
+    def __init__(self, title: str = "Tekpro Backup", version: str = "v0.6.0"):
+        super().__init__()
+        self.title(title)
+        self.geometry("1000x720")
+        self.minsize(900, 600)
+
+        # Tema claro moderno
+        apply_theme()
+
+        # Estado / Config persistente
+        self.cfg = AppConfig.load()
+        self.selected_folder: Path | None = Path(self.cfg.last_source) if self.cfg.last_source else None
+        self.is_running = False
+
+        # Variables UI (destinos)
+        self.use_local_var = ctk.BooleanVar(value=self.cfg.use_local)
+        self.use_server_var = ctk.BooleanVar(value=self.cfg.use_server)
+
+        # Wizard
+        self.mode_var = ctk.StringVar(value="")   # "lab" | "general"
+
+        # Filtros lab
+        self.backup_all_var = ctk.BooleanVar(value=getattr(self.cfg, "backup_all", True))
+        self.exclude_vars: dict[str, ctk.BooleanVar] = {}
+
+        # MariaDB (lab)
+        self.mariadb_enable_var = ctk.BooleanVar(value=getattr(self.cfg, "mariadb_enabled", False))
+        self.mariadb_path_entry = None
+        self.mariadb_browse_btn = None
+        self.lab_db_block = None
+
+        # Widgets referenciados
+        self.folder_entry = None
+        self.path_label = None
+        self.files_stat = None
+        self.size_stat = None
+        self.local_dest_entry = None
+        self.local_dest_btn = None
+        self.start_btn = None  # (ya no se dibuja en UI)
+        self.progress = None
+        self.percent_label = None
+        self.status_label = None
+        self.license_badge = None
+        self.next_run_label = None
+        self.elapsed_label = None
+        self.output_label = None
+        self.local_copy_label = None
+
+        # Contenedores
+        self.root_frame = None
+        self.topbar = None
+        self.content = None
+        self.startup_panel = None
+        self.schedule_panel = None
+        # Bloques lab
+        self.lab_filters_block = None
+        self.exclude_list_frame = None
+        self.left_scroller = None
+
+        # Tabs (nuevo)
+        self.tabview = None
+        self.settings_panel = None
+
+        # Timer de tarea
+        self._task_start_ts: float | None = None
+        self._timer_id: str | None = None
+
+        # Scheduler (motor)
+        self.scheduler = BackupScheduler(job_func=lambda: self.after(0, self.start_backup))
+        # System tray
+        self.tray: TrayManager | None = None
+
+        # Construcción UI
+        self._build_ui(version)
+        # Programación inicial desde config
+        self._apply_schedule_to_engine()
+
+        # Wizard: solo si es primera vez
+        if self._should_skip_wizard():
+            self.hide_startup_panel()
+        else:
+            self.show_startup_panel()
+
+        # Eventos ventana
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        # Iniciar bandeja
+        try:
+            self.tray = TrayManager(
+                icon_path=ICON_PATH if ICON_PATH.exists() else None,
+                on_show=lambda: self.after(0, self._show_window),
+                on_quit=lambda: self.after(0, self._quit_app),
+                on_run_now=lambda: self.after(0, self.start_backup),
+                on_toggle_schedule=lambda: self.after(0, self._toggle_schedule_enabled_from_tray),
+                is_schedule_enabled=lambda: bool(self.cfg.schedule_enabled),
+                tooltip="Tekpro Backup"
+            )
+            self.tray.start()
+        except Exception as e:
+            print("No se pudo iniciar el icono de bandeja:", e)
+
+    # ---------------- UI ----------------
+    def _build_ui(self, version: str):
+        self.root_frame = ctk.CTkFrame(self, fg_color=Theme.BG, corner_radius=0)
+        self.root_frame.pack(fill="both", expand=True)
+
+        # Topbar
+        self.topbar = ctk.CTkFrame(
+            self.root_frame, height=72, fg_color=Theme.CARD,
+            corner_radius=16, border_width=1, border_color=Theme.BORDER
+        )
+        self.topbar.pack(fill="x", padx=18, pady=(18, 10))
+        self.topbar.grid_columnconfigure(0, weight=1)
+
+        # Logo (izquierda)
+        if LOGO_PATH.exists():
+            try:
+                img = Image.open(LOGO_PATH)
+                ratio = img.width / img.height if img.height else 1
+                target_h = 44
+                target_w = int(target_h * ratio)
+                img = img.resize((target_w, target_h), Image.LANCZOS)
+                self.logo_ctk = ctk.CTkImage(light_image=img, dark_image=img, size=(target_w, target_h))
+                ctk.CTkLabel(self.topbar, image=self.logo_ctk, text="", fg_color="transparent").grid(
+                    row=0, column=0, padx=(12, 14), pady=12, sticky="w"
+                )
+            except Exception as e:
+                print(f"No se pudo cargar el logo: {e}")
+
+        # Controles (derecha)
+        right_wrap = ctk.CTkFrame(self.topbar, fg_color="transparent")
+        right_wrap.grid(row=0, column=1, sticky="e", padx=12, pady=12)
+
+        self.license_badge = ctk.CTkLabel(
+            right_wrap, text="Licencia: —",
+            font=("Segoe UI", 12, "bold"),
+            fg_color=Theme.SUCCESS_BG, text_color=Theme.SUCCESS_TEXT,
+            corner_radius=8, padx=10, pady=6
+        )
+        self.license_badge.pack(side="left", padx=(0, 8))
+
+        ver_badge = ctk.CTkLabel(
+            right_wrap, text=version, font=("Segoe UI", 12, "bold"),
+            fg_color=Theme.BADGE_BG, text_color=Theme.BADGE_TEXT,
+            corner_radius=8, padx=10, pady=6
+        )
+        ver_badge.pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(right_wrap, text="Cambiar modo", width=120,
+                      command=self.show_startup_panel,
+                      fg_color=Theme.ACCENT, hover_color=Theme.ACCENT_HOVER).pack(side="left")
+
+        # -------- Tabs --------
+        self.tabview = ctk.CTkTabview(self.root_frame)
+        self.tabview.pack(fill="both", expand=True, padx=18, pady=(6, 14))
+
+        backup_tab = self.tabview.add("Backup")
+        settings_tab = self.tabview.add("Settings")
+
+        # -------- Contenido (tab Backup) --------
+        self.content = ctk.CTkFrame(backup_tab, fg_color=Theme.BG)
+        self.content.pack(fill="both", expand=True)
+        self.content.grid_columnconfigure(0, weight=5, uniform="cols")
+        self.content.grid_columnconfigure(1, weight=3, uniform="cols")
+        self.content.grid_rowconfigure(0, weight=1)
+
+        # Izquierda y derecha
+        self._build_left_side(self.content)
+        self._build_right_side(self.content)
+
+        # Wizard inicial (scroll)
+        self.startup_panel = self._build_startup_panel(self.content)
+        self.startup_panel.grid(row=0, column=0, columnspan=2, sticky="nsew")
+
+        # -------- Settings Tab --------
+        self.settings_panel = SettingsPanel(settings_tab, cfg=self.cfg, on_saved=self._on_settings_saved)
+        self.settings_panel.pack(fill="both", expand=True)
+
+    def _on_settings_saved(self):
+        # Actualiza UI dependiente y scheduler si cambia algo relevante
+        self._apply_config_to_main_ui()
+        self._apply_schedule_to_engine()
+        self._set_status("Settings guardados.")
+
+    def _build_left_side(self, parent: ctk.CTkFrame):
+        # Scrollable
+        self.left_scroller = ctk.CTkScrollableFrame(parent, corner_radius=16, fg_color=Theme.CARD)
+        self.left_scroller.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        self.left_scroller.grid_columnconfigure(0, weight=1)
+
+        left_inner = ctk.CTkFrame(self.left_scroller, fg_color="transparent")
+        left_inner.grid(row=0, column=0, sticky="nsew")
+        left_inner.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(left_inner, text="Configuración rápida", font=("Segoe UI", 18, "bold"),
+                     text_color=Theme.TEXT).grid(row=0, column=0, sticky="w", padx=18, pady=(18, 10))
+
+        # Selección carpeta
+        select_block = ctk.CTkFrame(left_inner, fg_color=Theme.SUBCARD, corner_radius=12)
+        select_block.grid(row=1, column=0, sticky="ew", padx=18, pady=(2, 12))
+        select_block.grid_columnconfigure(0, weight=1)
+
+        self.folder_entry = ctk.CTkEntry(select_block, placeholder_text="Selecciona una carpeta origen…")
+        self.folder_entry.grid(row=0, column=0, sticky="ew", padx=(14, 8), pady=(14, 8), ipady=2)
+        ctk.CTkButton(select_block, text="Buscar…", width=120, command=self.select_folder,
+                      fg_color=Theme.ACCENT, hover_color=Theme.ACCENT_HOVER).grid(
+            row=0, column=1, padx=(0, 14), pady=(14, 8)
+        )
+
+        # Origen y resumen compacto
+        origin_summary = ctk.CTkFrame(select_block, fg_color=Theme.MUTED, corner_radius=12)
+        origin_summary.grid(row=1, column=0, columnspan=2, sticky="ew", padx=12, pady=(0, 12))
+        origin_summary.grid_columnconfigure(0, weight=1)
+
+        self.path_label = ctk.CTkLabel(
+            origin_summary,
+            text="— Sin carpeta seleccionada —",
+            anchor="w", justify="left", text_color=Theme.SUBTEXT
+        )
+        self.path_label.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 6))
+        self._bind_auto_wrap(self.path_label, origin_summary, pad=28)
+
+        stats_row = ctk.CTkFrame(origin_summary, fg_color="transparent")
+        stats_row.grid(row=1, column=0, sticky="ew", padx=10, pady=(0, 10))
+        stats_row.grid_columnconfigure(0, weight=1)
+        self.files_stat = ctk.CTkLabel(stats_row, text="Archivos: —", font=("Segoe UI", 13), text_color=Theme.TEXT)
+        self.size_stat  = ctk.CTkLabel(stats_row, text="Tamaño estimado: —", font=("Segoe UI", 13), text_color=Theme.TEXT)
+        self.files_stat.grid(row=0, column=0, sticky="w", padx=4, pady=(2, 2))
+        self.size_stat.grid(row=1, column=0, sticky="w", padx=4, pady=(0, 2))
+
+        # -------- MariaDB (LAB) --------
+        self.lab_db_block = ctk.CTkFrame(left_inner, fg_color=Theme.SUBCARD, corner_radius=12)
+        self.lab_db_block.grid(row=2, column=0, sticky="ew", padx=18, pady=(0, 12))
+        self.lab_db_block.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(self.lab_db_block, text="Laboratorio · Backup MariaDB",
+                     font=("Segoe UI", 14, "bold"), text_color=Theme.TEXT).grid(
+            row=0, column=0, sticky="w", padx=14, pady=(12, 4)
+        )
+
+        mariadb_row1 = ctk.CTkFrame(self.lab_db_block, fg_color="transparent")
+        mariadb_row1.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 6))
+        mariadb_row1.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkCheckBox(
+            mariadb_row1,
+            text="Incluir backup de la base de datos MariaDB (tekpro)",
+            variable=self.mariadb_enable_var,
+            command=self._on_toggle_mariadb,
+            text_color=Theme.TEXT
+        ).grid(row=0, column=0, sticky="w", padx=2, pady=(4, 8))
+
+        mariadb_row2 = ctk.CTkFrame(self.lab_db_block, fg_color=Theme.MUTED, corner_radius=12)
+        mariadb_row2.grid(row=2, column=0, sticky="ew", padx=0, pady=(0, 12))
+        mariadb_row2.grid_columnconfigure(0, weight=1)
+
+        self.mariadb_path_entry = ctk.CTkEntry(mariadb_row2, placeholder_text=r"Ruta a bin de MariaDB (ej. C:\Program Files\MariaDB 11.6\bin)")
+        self.mariadb_path_entry.grid(row=0, column=0, sticky="ew", padx=(12, 8), pady=10)
+
+        self.mariadb_browse_btn = ctk.CTkButton(
+            mariadb_row2, text="Examinar…", width=110,
+            command=self._browse_mariadb_bin,
+            fg_color=Theme.ACCENT, hover_color=Theme.ACCENT_HOVER
+        )
+        self.mariadb_browse_btn.grid(row=0, column=1, padx=(0, 12), pady=10)
+
+        if getattr(self.cfg, "mariadb_bin", None):
+            self.mariadb_path_entry.insert(0, self.cfg.mariadb_bin)
+        else:
+            guess = self._detect_mariadb_bin()
+            if guess:
+                self.mariadb_path_entry.insert(0, str(guess))
+
+        # Filtros de laboratorio
+        self.lab_filters_block = ctk.CTkFrame(left_inner, fg_color=Theme.SUBCARD, corner_radius=12)
+        self.lab_filters_block.grid(row=3, column=0, sticky="ew", padx=18, pady=(0, 12))
+        self.lab_filters_block.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(self.lab_filters_block, text="Laboratorio · Filtros de subcarpetas",
+                     font=("Segoe UI", 14, "bold"), text_color=Theme.TEXT).grid(
+            row=0, column=0, sticky="w", padx=14, pady=(12, 4)
+        )
+
+        self.backup_all_cb = ctk.CTkCheckBox(
+            self.lab_filters_block, text="Respaldar todo el folder",
+            variable=self.backup_all_var, command=self._on_toggle_backup_all,
+            text_color=Theme.TEXT
+        )
+        self.backup_all_cb.grid(row=1, column=0, sticky="w", padx=14, pady=(0, 10))
+
+        self.exclude_list_frame = ctk.CTkScrollableFrame(self.lab_filters_block, fg_color=Theme.MUTED, corner_radius=12, height=140)
+        self.exclude_list_frame.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 10))
+        self.exclude_list_frame.grid_columnconfigure(0, weight=1)
+
+        btns = ctk.CTkFrame(self.lab_filters_block, fg_color="transparent")
+        btns.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 12))
+        ctk.CTkButton(btns, text="Excluir todos", width=130,
+                      command=self._exclude_all, fg_color="#F59E0B", hover_color="#B45309").pack(side="left", padx=(0, 8))
+        ctk.CTkButton(btns, text="Limpiar selección", width=150,
+                      command=self._clear_exclusions, fg_color="#6B7280", hover_color="#374151").pack(side="left")
+
+        self._refresh_lab_filters_visibility()
+        self._refresh_lab_db_visibility()
+
+        # Destinos
+        destinations_block = ctk.CTkFrame(left_inner, fg_color=Theme.SUBCARD, corner_radius=12)
+        destinations_block.grid(row=4, column=0, sticky="ew", padx=18, pady=(0, 12))
+        destinations_block.grid_columnconfigure(0, weight=1)
+
+        self.cb_local = ctk.CTkCheckBox(destinations_block, text="Guardar copia local",
+                                        variable=self.use_local_var, command=self._on_toggle_local,
+                                        text_color=Theme.TEXT)
+        self.cb_local.grid(row=0, column=0, sticky="w", padx=14, pady=(14, 6))
+
+        local_row = ctk.CTkFrame(destinations_block, fg_color=Theme.MUTED, corner_radius=12)
+        local_row.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 12))
+        local_row.grid_columnconfigure(0, weight=1)
+
+        self.local_dest_entry = ctk.CTkEntry(local_row)
+        self.local_dest_entry.grid(row=0, column=0, sticky="ew", padx=(12, 8), pady=10)
+        self.local_dest_btn = ctk.CTkButton(local_row, text="Cambiar…", width=110, command=self.select_local_dest,
+                                            fg_color=Theme.ACCENT, hover_color=Theme.ACCENT_HOVER)
+        self.local_dest_btn.grid(row=0, column=1, padx=(0, 12), pady=10)
+
+        self.cb_server = ctk.CTkCheckBox(destinations_block, text="Subir al servidor (pendiente de configurar)",
+                                         variable=self.use_server_var, command=self._on_toggle_server,
+                                         text_color=Theme.TEXT)
+        self.cb_server.grid(row=2, column=0, sticky="w", padx=14, pady=(0, 14))
+
+        # Programación
+        self.schedule_panel = SchedulePanel(
+            left_inner, cfg=self.cfg,
+            on_apply=self._on_schedule_apply,
+            on_run_now=lambda: self.start_backup()
+        )
+        self.schedule_panel.grid(row=5, column=0, sticky="ew", padx=18, pady=(0, 12))
+
+        # (Botones de acciones removidos)
+
+    def _build_right_side(self, parent: ctk.CTkFrame):
+        # Panel único: Progreso + Estado + info útil
+        right_panel = ctk.CTkFrame(
+            parent, corner_radius=16, fg_color=Theme.CARD,
+            border_width=1, border_color=Theme.BORDER
+        )
+        right_panel.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
+        right_panel.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(right_panel, text="Progreso y estado", font=("Segoe UI", 16, "bold"),
+                     text_color=Theme.TEXT).grid(row=0, column=0, sticky="w", padx=16, pady=(16, 8))
+
+        prog_box = ctk.CTkFrame(right_panel, fg_color=Theme.SUBCARD, corner_radius=12)
+        prog_box.grid(row=1, column=0, sticky="ew", padx=16, pady=(0, 12))
+        prog_box.grid_columnconfigure(0, weight=1)
+
+        self.progress = ctk.CTkProgressBar(prog_box, progress_color=Theme.ACCENT)
+        self.progress.grid(row=0, column=0, sticky="ew", padx=14, pady=(16, 8))
+        self.progress.set(0)
+        self.percent_label = ctk.CTkLabel(prog_box, text="0%", width=40, anchor="e", text_color=Theme.TEXT)
+        self.percent_label.grid(row=0, column=1, sticky="e", padx=(0, 14))
+
+        self.status_label = ctk.CTkLabel(prog_box, text="Listo.", anchor="w", justify="left",
+                                         font=("Segoe UI", 12), text_color=Theme.SUBTEXT)
+        self.status_label.grid(row=1, column=0, columnspan=2, sticky="ew", padx=14, pady=(0, 12))
+        self._bind_auto_wrap(self.status_label, prog_box, pad=28)
+
+        # Info útil
+        info_box = ctk.CTkFrame(right_panel, fg_color=Theme.SUBCARD, corner_radius=12)
+        info_box.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 16))
+        info_box.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(info_box, text="Tiempo:", text_color=Theme.TEXT).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 4))
+        self.elapsed_label = ctk.CTkLabel(info_box, text="00:00", text_color=Theme.SUBTEXT)
+        self.elapsed_label.grid(row=0, column=1, sticky="w", padx=6, pady=(12, 4))
+
+        ctk.CTkLabel(info_box, text="Archivo temporal:", text_color=Theme.TEXT).grid(row=1, column=0, sticky="w", padx=14, pady=(0, 4))
+        self.output_label = ctk.CTkLabel(info_box, text="—", text_color=Theme.SUBTEXT)
+        self.output_label.grid(row=1, column=1, sticky="w", padx=6, pady=(0, 4))
+
+        ctk.CTkLabel(info_box, text="Destino local:", text_color=Theme.TEXT).grid(row=2, column=0, sticky="w", padx=14, pady=(0, 12))
+        self.local_copy_label = ctk.CTkLabel(info_box, text="—", text_color=Theme.SUBTEXT)
+        self.local_copy_label.grid(row=2, column=1, sticky="w", padx=6, pady=(0, 12))
+
+        # Próxima ejecución
+        self.next_run_label = ctk.CTkLabel(right_panel, text="Próxima ejecución: —",
+                                           anchor="w", font=("Segoe UI", 11), text_color=Theme.SUBTEXT)
+        self.next_run_label.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 16))
+
+    # ---------- Startup (wizard) ----------
+    def _build_startup_panel(self, parent: ctk.CTkFrame):
+        panel = ctk.CTkScrollableFrame(parent, corner_radius=16, fg_color=Theme.CARD)
+        panel.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(panel, text="Configuración inicial", font=("Segoe UI", 20, "bold"),
+                     text_color=Theme.TEXT).grid(row=0, column=0, pady=(20, 6))
+        ctk.CTkLabel(panel, text="¿El backup es para laboratorio?", font=("Segoe UI", 14),
+                     text_color=Theme.SUBTEXT).grid(row=1, column=0, pady=(0, 12))
+
+        radios = ctk.CTkFrame(panel, fg_color=Theme.SUBCARD, corner_radius=12)
+        radios.grid(row=2, column=0, sticky="ew", padx=16, pady=(0, 12))
+        radios.grid_columnconfigure(0, weight=1)
+
+        r1 = ctk.CTkRadioButton(radios, text="Sí, laboratorio", variable=self.mode_var, value="lab",
+                                command=self._on_mode_change, text_color=Theme.TEXT)
+        r2 = ctk.CTkRadioButton(radios, text="No, general", variable=self.mode_var, value="general",
+                                command=self._on_mode_change, text_color=Theme.TEXT)
+        r1.grid(row=0, column=0, sticky="w", padx=12, pady=(12, 6))
+        r2.grid(row=1, column=0, sticky="w", padx=12, pady=(0, 12))
+
+        self.lab_hint = ctk.CTkLabel(panel, text="", anchor="w", text_color=Theme.SUBTEXT)
+        self.lab_hint.grid(row=3, column=0, sticky="ew", padx=16, pady=(0, 8))
+        self.lab_hint.grid_remove()
+
+        self.lab_block = ctk.CTkFrame(panel, fg_color=Theme.SUBCARD, corner_radius=12)
+        self.lab_block.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 12))
+        self.lab_block.grid_columnconfigure(0, weight=1)
+        self.lab_block.grid_remove()
+
+        ctk.CTkLabel(self.lab_block, text="Detección de licencia (ctrl.t)",
+                     font=("Segoe UI", 14, "bold"), text_color=Theme.TEXT).grid(
+            row=0, column=0, sticky="w", padx=12, pady=(12, 4)
+        )
+        self.detect_status = ctk.CTkLabel(self.lab_block, text="—", anchor="w", text_color=Theme.SUBTEXT)
+        self.detect_status.grid(row=1, column=0, sticky="ew", padx=12)
+
+        detect_row = ctk.CTkFrame(self.lab_block, fg_color=Theme.MUTED, corner_radius=12)
+        detect_row.grid(row=2, column=0, sticky="ew", padx=12, pady=(8, 12))
+        detect_row.grid_columnconfigure(0, weight=1)
+        self.lab_dir_entry = ctk.CTkEntry(detect_row, placeholder_text="Ruta TekproDef (ej. C:\\TekproDef)")
+        self.lab_dir_entry.grid(row=0, column=0, sticky="ew", padx=(12, 8), pady=10)
+        ctk.CTkButton(detect_row, text="Examinar…", width=110, command=self._browse_lab_dir,
+                      fg_color=Theme.ACCENT, hover_color=Theme.ACCENT_HOVER).grid(
+            row=0, column=1, padx=(0, 12), pady=10
+        )
+
+        manual_row = ctk.CTkFrame(self.lab_block, fg_color=Theme.MUTED, corner_radius=12)
+        manual_row.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 12))
+        manual_row.grid_columnconfigure(0, weight=1)
+        ctk.CTkLabel(manual_row, text="Licencia manual (si no se detecta):",
+                     text_color=Theme.SUBTEXT).grid(row=0, column=0, sticky="w", padx=12, pady=(8, 2))
+        self.license_entry = ctk.CTkEntry(manual_row, placeholder_text="Escribe la licencia…")
+        self.license_entry.grid(row=1, column=0, sticky="ew", padx=12, pady=(2, 12))
+
+        actions = ctk.CTkFrame(panel, fg_color=Theme.CARD)
+        actions.grid(row=5, column=0, sticky="ew", padx=16, pady=(0, 20))
+        actions.grid_columnconfigure(0, weight=1)
+        self.continue_btn = ctk.CTkButton(actions, text="Continuar", width=160, state="disabled",
+                                          command=self._finish_startup,
+                                          fg_color=Theme.ACCENT, hover_color=Theme.ACCENT_HOVER)
+        self.continue_btn.grid(row=0, column=0, pady=12)
+
+        return panel
+
+    def show_startup_panel(self):
+        self.mode_var.set("")
+        if hasattr(self, "detect_status") and self.detect_status:
+            self.detect_status.configure(text="—")
+        if hasattr(self, "lab_hint") and self.lab_hint:
+            self.lab_hint.grid_remove()
+        if hasattr(self, "lab_block") and self.lab_block:
+            self.lab_block.grid_remove()
+        if hasattr(self, "lab_dir_entry") and self.lab_dir_entry:
+            self.lab_dir_entry.delete(0, "end")
+            self.lab_dir_entry.insert(0, str(DEFAULT_LAB_DIR))
+        self.startup_panel.lift()
+        self._update_continue_state()
+
+    def hide_startup_panel(self):
+        self.startup_panel.lower()
+        self._apply_config_to_main_ui()
+
+    def _should_skip_wizard(self) -> bool:
+        try:
+            if getattr(self.cfg, "setup_done", False):
+                return True
+            if self.cfg.is_lab and (self.cfg.lab_license or self.cfg.lab_dir):
+                return True
+            if self.cfg.last_source or self.cfg.local_dest:
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _on_mode_change(self):
+        mode = self.mode_var.get()
+        if mode == "lab":
+            self.lab_hint.configure(
+                text="Al continuar, intentaremos detectar automáticamente la licencia en C:\\TekproDef\\ctrl.t.\nSi no se encuentra, podrás elegir la carpeta o escribir la licencia manualmente."
+            )
+            self.lab_hint.grid()
+            self.lab_block.grid_remove()
+        else:
+            self.lab_hint.grid_remove()
+            self.lab_block.grid_remove()
+        self._update_continue_state()
+
+    def _update_continue_state(self):
+        self.continue_btn.configure(state="normal" if self.mode_var.get() in ("lab", "general") else "disabled")
+
+    def _finish_startup(self):
+        mode = self.mode_var.get()
+        if mode == "general":
+            self.cfg.is_lab = False
+            self.cfg.lab_dir = None
+            self.cfg.lab_license = None
+            self.cfg.setup_done = True
+            self.cfg.save()
+            self._update_license_badge()
+            self.hide_startup_panel()
+            return
+
+        lic = detect_license_in_dir(DEFAULT_LAB_DIR)
+        if lic:
+            self.cfg.is_lab = True
+            self.cfg.lab_dir = str(DEFAULT_LAB_DIR)
+            self.cfg.lab_license = lic
+            self.cfg.setup_done = True
+            self.cfg.save()
+            self._update_license_badge()
+            self.hide_startup_panel()
+            return
+
+        self.lab_hint.configure(text="No se encontró licencia automáticamente. Localiza la carpeta o escribe la licencia.")
+        self.lab_block.grid()
+        self.detect_status.configure(text=f"⚠️ No se encontró {CTRL_FILENAME} en {DEFAULT_LAB_DIR}")
+        self.continue_btn.configure(state="disabled")
+
+        def _validate_and_continue():
+            manual = self.license_entry.get().strip() if self.license_entry else ""
+            cand_dir_text = self.lab_dir_entry.get().strip() if self.lab_dir_entry else ""
+            cand_dir = Path(cand_dir_text) if cand_dir_text else None
+            lic2 = detect_license_in_dir(cand_dir) if cand_dir else None
+            final_lic = lic2 or (manual if manual else None)
+            if final_lic:
+                self.cfg.is_lab = True
+                self.cfg.lab_dir = str(cand_dir) if lic2 else None
+                self.cfg.lab_license = final_lic
+                self.cfg.setup_done = True
+                self.cfg.save()
+                self._update_license_badge()
+                self.hide_startup_panel()
+            else:
+                self.detect_status.configure(text="✖ No se pudo obtener la licencia. Revisa la carpeta o escribe la licencia manual.")
+        self.continue_btn.configure(state="normal", command=_validate_and_continue)
+
+    def _browse_lab_dir(self):
+        dir_sel = filedialog.askdirectory(title="Selecciona la carpeta TekproDef (contiene ctrl.t)")
+        if dir_sel:
+            self.lab_dir_entry.delete(0, "end"); self.lab_dir_entry.insert(0, dir_sel)
+            lic = detect_license_in_dir(Path(dir_sel))
+            if lic:
+                self.detect_status.configure(text=f"✅ Licencia detectada en {Path(dir_sel)/CTRL_FILENAME} → {lic}")
+                self.continue_btn.configure(state="normal")
+            else:
+                self.detect_status.configure(text="⚠️ No se encontró ctrl.t o está vacío en la carpeta seleccionada.")
+
+    # ---------- Programación ----------
+    def _on_schedule_apply(self, data: dict):
+        self.cfg.schedule_enabled = bool(data["schedule_enabled"])
+        self.cfg.schedule_freq = data["schedule_freq"]
+        self.cfg.schedule_hour12 = int(data["schedule_hour12"])
+        self.cfg.schedule_minute = int(data["schedule_minute"])
+        self.cfg.schedule_ampm = data["schedule_ampm"]
+        self.cfg.schedule_weekday = data["schedule_weekday"]
+        self.cfg.schedule_monthday = int(data["schedule_monthday"])
+        self.cfg.save()
+        self._apply_schedule_to_engine()
+
+    def _apply_schedule_to_engine(self):
+        cfg = ScheduleConfig(
+            enabled=self.cfg.schedule_enabled,
+            freq=self.cfg.schedule_freq,
+            hour12=self.cfg.schedule_hour12,
+            minute=self.cfg.schedule_minute,
+            ampm=self.cfg.schedule_ampm,
+            weekday=self.cfg.schedule_weekday,
+            monthday=self.cfg.schedule_monthday
+        )
+        self.scheduler.start_or_update(cfg)
+
+        # Guardar próxima ejecución para recuperar corridas perdidas
+        nxt = self.scheduler.next_run()
+        try:
+            self.cfg.next_run_at = nxt.isoformat() if nxt else None
+            self.cfg.save()
+        except Exception:
+            pass
+
+        self._refresh_next_run_label()
+
+        # Verificar corridas perdidas (asincrónico al mainloop)
+        self.after(0, self._recover_missed_run)
+
+    def _refresh_next_run_label(self):
+        nxt = self.scheduler.next_run()
+        if nxt:
+            try:
+                local = nxt.astimezone() if hasattr(nxt, "astimezone") else nxt
+                hh = local.strftime("%I:%M %p").lstrip("0")
+                date = local.strftime("%Y-%m-%d")
+                self.next_run_label.configure(text=f"Próxima ejecución: {date} a las {hh}")
+            except Exception:
+                self.next_run_label.configure(text=f"Próxima ejecución: {nxt}")
+        else:
+            self.next_run_label.configure(text="Próxima ejecución: —")
+
+    def _toggle_schedule_enabled_from_tray(self):
+        new_val = not self.cfg.schedule_enabled
+        self.cfg.schedule_enabled = new_val
+        self.cfg.save()
+        self.scheduler.toggle_enabled(new_val)
+        self._refresh_next_run_label()
+
+        # Actualizar próxima ejecución persistida
+        try:
+            nxt = self.scheduler.next_run()
+            self.cfg.next_run_at = nxt.isoformat() if nxt else None
+            self.cfg.save()
+        except Exception:
+            pass
+
+        if self.schedule_panel:
+            self.schedule_panel.enabled_var.set(new_val)
+
+        # Si acabamos de habilitar, verificar si estaba atrasado
+        if new_val:
+            self.after(0, self._recover_missed_run)
+
+    def _recover_missed_run(self):
+        """Si la próxima ejecución guardada quedó en el pasado, ofrece ejecutar ahora o esperar el nuevo ciclo."""
+        try:
+            if not self.cfg.schedule_enabled:
+                return
+
+            nxt_txt = getattr(self.cfg, "next_run_at", None)
+            if not nxt_txt:
+                return
+
+            try:
+                nxt = datetime.fromisoformat(nxt_txt)
+            except Exception:
+                return
+
+            now = datetime.now(nxt.tzinfo) if nxt.tzinfo else datetime.now()
+            # Margen de gracia 60s para evitar falsos positivos en el borde
+            grace_seconds = 60
+            overdue = (now - nxt).total_seconds() > grace_seconds
+
+            if overdue and not self.is_running:
+                # Calcular (aproximar) el nuevo próximo
+                new_nxt = self.scheduler.next_run()
+                old_str = nxt.strftime("%Y-%m-%d %I:%M %p")
+                new_str = new_nxt.strftime("%Y-%m-%d %I:%M %p") if new_nxt else "—"
+
+                try:
+                    from tkinter import messagebox
+                    msg = (
+                        f"Su backup programado no corrió el {old_str}.\n"
+                        f"Ahora está programado para {new_str}.\n\n"
+                        "¿Desea ejecutar un backup ahora mismo?"
+                    )
+                    run_now = messagebox.askyesno("Backup atrasado", msg)
+                except Exception:
+                    run_now = True  # en entornos sin UI, ejecuta directo
+
+                if run_now:
+                    self._set_status("Ejecutando backup atrasado ahora…")
+                    self.start_backup()
+                else:
+                    self._set_status("Se esperará al próximo ciclo programado.")
+                # Guardar la siguiente ejecución que calcule el scheduler
+                try:
+                    new_nxt2 = self.scheduler.next_run()
+                    self.cfg.next_run_at = new_nxt2.isoformat() if new_nxt2 else None
+                    self.cfg.save()
+                except Exception:
+                    pass
+                self._refresh_next_run_label()
+        except Exception as e:
+            try:
+                self._set_status(f"⚠️ Error verificando corrida perdida: {e}")
+            except Exception:
+                pass
+
+    # ---------- Lógica backup ----------
+    def _on_toggle_local(self):
+        self._toggle_local_ui()
+        self._after_change_config()
+
+    def _on_toggle_server(self):
+        self._after_change_config()
+
+    def _toggle_local_ui(self):
+        enabled = bool(self.use_local_var.get())
+        state = "normal" if enabled else "disabled"
+        if self.local_dest_entry: self.local_dest_entry.configure(state=state)
+        if self.local_dest_btn: self.local_dest_btn.configure(state=state)
+
+    def _after_change_config(self):
+        self.cfg.use_local = bool(self.use_local_var.get())
+        self.cfg.use_server = bool(self.use_server_var.get())
+        self.cfg.last_source = str(self.selected_folder) if self.selected_folder else None
+        self.cfg.local_dest = (self.local_dest_entry.get() or "").strip() if self.local_dest_entry else None
+        self.cfg.backup_all = bool(self.backup_all_var.get())
+        self.cfg.last_excluded_subdirs = self._current_excluded_names()
+        # MariaDB
+        self.cfg.mariadb_enabled = bool(self.mariadb_enable_var.get())
+        if self.mariadb_path_entry:
+            self.cfg.mariadb_bin = (self.mariadb_path_entry.get() or "").strip()
+        self.cfg.save()
+
+    def select_folder(self):
+        path = filedialog.askdirectory(title="Selecciona la carpeta a respaldar")
+        if not path: return
+        self.selected_folder = Path(path)
+        self.folder_entry.delete(0, "end"); self.folder_entry.insert(0, str(self.selected_folder))
+        self.path_label.configure(text=str(self.selected_folder))
+
+        # Reconstruir lista de subcarpetas para exclusión (si modo lab)
+        self._populate_exclude_list()
+
+        self.files_stat.configure(text="Archivos: calculando…")
+        self.size_stat.configure(text="Tamaño estimado: calculando…")
+        if self.start_btn:
+            self.start_btn.configure(state="disabled")
+
+        def analyze():
+            try:
+                total_files, total_bytes = count_files_and_size(self.selected_folder)
+                self.after(0, lambda: self.files_stat.configure(text=f"Archivos: {total_files:,}".replace(",", ".")))
+                self.after(0, lambda: self.size_stat.configure(text=f"Tamaño estimado: {naturalsize(total_bytes)}"))
+            finally:
+                if self.start_btn:
+                    self.after(0, lambda: self.start_btn.configure(state="normal"))
+                self.after(0, self._after_change_config)
+        threading.Thread(target=analyze, daemon=True).start()
+
+    def select_local_dest(self):
+        dest = filedialog.askdirectory(title="Selecciona destino para la copia local")
+        if dest:
+            self.local_dest_entry.delete(0, "end"); self.local_dest_entry.insert(0, dest)
+            self._after_change_config()
+
+    # ======= NUEVO: helpers de cifrado / zip / nombre / retención / report =======
+    def _ensure_encryption_lib(self) -> bool:
+        """Verifica que pyzipper esté disponible; si no, muestra ayuda."""
+        try:
+            import pyzipper  # noqa: F401
+            return True
+        except Exception as e:
+            self._set_status("Falta dependencia 'pyzipper' para crear ZIP cifrados.")
+            try:
+                from tkinter import messagebox
+                messagebox.showerror(
+                    "Dependencia faltante",
+                    "No se encontró 'pyzipper'.\n\nInstálalo con:\n\npip install pyzipper"
+                )
+            except Exception:
+                print("pyzipper requerido:", e)
+            return False
+
+    def _sanitize_for_filename(self, s: str) -> str:
+        allowed = []
+        for ch in (s or "GENERAL"):
+            if ch.isalnum():
+                allowed.append(ch)
+            elif ch in ("-", "_"):
+                allowed.append(ch)
+            else:
+                allowed.append("-")
+        out = "".join(allowed).strip("-")
+        return out or "GENERAL"
+
+    def _build_backup_filename(self) -> str:
+        lic = self._sanitize_for_filename(self.cfg.lab_license) if self.cfg.is_lab else "GENERAL"
+        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        return f"tekpro_{lic}_{timestamp}.zip"
+
+    def _report_upload(self, server_url: str, *, license_str: str, backup_name: str,
+                       stage: str, percent: int = 0, message: str = "", created_at: datetime | None = None):
+        """Notifica al servidor el estado del proceso (si el endpoint existe). No rompe si falla."""
+        try:
+            # Si existe services.uploader.report_upload_progress, úsalo
+            try:
+                from services.uploader import report_upload_progress  # type: ignore
+                ok, _ = report_upload_progress(
+                    server_url=server_url,
+                    license_str=license_str,
+                    backup_name=backup_name,
+                    stage=stage,
+                    percent=percent,
+                    message=message or "",
+                    created_at=created_at or datetime.now(),
+                    headers=getattr(self.cfg, "server_headers", None),
+                    timeout=getattr(self.cfg, "server_timeout", 15),
+                )
+                print(f"[UPLOAD:REPORT] {stage} {percent}% → {server_url.rstrip('/')}/api/upload/report")
+                return ok
+            except Exception:
+                # Fallback: POST directo
+                import requests
+                base = server_url.rstrip("/")
+                if base.endswith("/api/upload"):
+                    base = base[: -len("/api/upload")]
+                url = base + "/api/upload/report"
+                payload = {
+                    "license": license_str,
+                    "backup_name": backup_name,
+                    "stage": stage,
+                    "percent": int(percent),
+                    "message": message or "",
+                    "created_at": (created_at or datetime.now()).isoformat(),
+                }
+                hdrs = getattr(self.cfg, "server_headers", None) or {}
+                requests.post(url, json=payload, headers=hdrs, timeout=getattr(self.cfg, "server_timeout", 15))
+                print(f"[UPLOAD:REPORT] {stage} {percent}% → {url}")
+                return True
+        except Exception as e:
+            print(f"[UPLOAD:REPORT:ERR] {e}")
+            return False
+
+    def _zip_folder_encrypted(
+        self,
+        src_folder: Path,
+        zip_path: Path,
+        *,
+        exclude_subdirs: list[str] | set[str] | None = None,
+        password: str,
+        progress_cb=None,
+        status_cb=None,
+    ) -> None:
+        """Comprime con AES (pyzipper) respetando exclusiones de 1er nivel."""
+        if status_cb:
+            try: status_cb("Preparando compresión cifrada…")
+            except Exception: pass
+
+        import pyzipper  # asegurado por _ensure_encryption_lib
+        import zipfile as _zip
+
+        src_folder = Path(src_folder).resolve()
+        zip_path = Path(zip_path)
+        zip_path.parent.mkdir(parents=True, exist_ok=True)
+        ex = set(exclude_subdirs or [])
+
+        # Conteo
+        total_files = 0
+        for root, dirs, files in os.walk(src_folder):
+            if Path(root).resolve() == src_folder:
+                dirs[:] = [d for d in dirs if d not in ex]
+            total_files += len(files)
+
+        done = 0
+        with pyzipper.AESZipFile(
+            str(zip_path), mode="w",
+            compression=_zip.ZIP_DEFLATED,
+            encryption=pyzipper.WZ_AES
+        ) as zf:
+            zf.pwd = password.encode("utf-8")
+            for root, dirs, files in os.walk(src_folder):
+                if Path(root).resolve() == src_folder:
+                    dirs[:] = [d for d in dirs if d not in ex]
+                for f in files:
+                    abs_f = Path(root) / f
+                    rel = abs_f.relative_to(src_folder)
+                    zf.write(str(abs_f), rel.as_posix())
+                    done += 1
+                    if total_files and progress_cb:
+                        try:
+                            progress_cb(int(done * 100 / total_files))
+                        except Exception:
+                            pass
+                    if status_cb and (done % 50 == 0):
+                        try:
+                            status_cb(f"Comprimiendo (cifrado)… {done}/{total_files}")
+                        except Exception:
+                            pass
+
+        if status_cb:
+            try: status_cb("Compresión cifrada finalizada.")
+            except Exception: pass
+
+    def _enforce_retention_by_count(self, folder: Path, *, keep: int = 3):
+        """Mantiene solo 'keep' zips más recientes; elimina el resto (más viejos)."""
+        try:
+            zips = [p for p in Path(folder).glob("tekpro_*.zip") if p.is_file()]
+            if len(zips) <= keep:
+                return
+            zips.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in zips[keep:]:
+                try:
+                    old.unlink(missing_ok=True)
+                    print(f"[RETENTION] Borrado backup antiguo: {old}")
+                except Exception as e:
+                    print(f"[RETENTION] No se pudo borrar {old}: {e}")
+        except Exception as e:
+            print(f"[RETENTION] Error en retención: {e}")
+
+    # ======= FIN helpers =======
+
+    def start_backup(self):
+        if self.is_running:
+            return
+        if not self.selected_folder or not self.selected_folder.exists():
+            try:
+                from tkinter import messagebox
+                messagebox.showerror("Error", "Selecciona una carpeta válida.")
+            except Exception:
+                pass
+            return
+
+        # Librería de cifrado (pyzipper)
+        if not self._ensure_encryption_lib():
+            return
+
+        want_local = bool(self.use_local_var.get())
+        want_server = bool(self.use_server_var.get())
+        if not want_local and not want_server:
+            self._set_status("No hay destinos seleccionados. No se realizará ninguna acción.")
+            return
+
+        # Exclusiones (lab)
+        exclude_names = set()
+        if self.cfg.is_lab and not self.backup_all_var.get():
+            exclude_names = set(self._current_excluded_names())
+
+        # Nombres y rutas
+        timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        tmp_dir = Path.cwd() / "tmp"
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+
+        backup_filename = self._build_backup_filename()  # tekpro_<LIC>_YYYY-MM-DD_HH-MM-SS.zip
+        staging_zip = tmp_dir / f"staging_{timestamp}.zip"  # ZIP cifrado temporal
+
+        self.output_label.configure(text=str(staging_zip))
+
+        # Destino local (si procede)
+        local_dir = None
+        local_path = None
+        if want_local:
+            raw = (self.local_dest_entry.get() or "").strip()
+            from core.config import appdata_dir
+            local_dir = Path(raw) if raw else (appdata_dir() / "backups")
+            try:
+                local_dir.mkdir(parents=True, exist_ok=True)
+            except Exception as e:
+                self._set_status(f"Destino local inválido: {e}")
+                try:
+                    from tkinter import messagebox
+                    messagebox.showerror("Destino local inválido", f"No se pudo crear/acceder al destino local:\n{e}")
+                except Exception:
+                    pass
+                return
+            local_path = local_dir / backup_filename
+
+        # URL de servidor (si procede) - Usamos HTTP explícitamente
+        default_url = "http://tekprodpwnloads.net:3012"
+        server_url = getattr(self.cfg, "server_url", default_url)
+        
+        # Asegurarse de que la URL use HTTP si no se especifica el protocolo
+        if server_url and not server_url.startswith(('http://', 'https://')):
+            server_url = f"http://{server_url}"
+        license_str = (self.cfg.lab_license or "GENERAL") if self.cfg.is_lab else "GENERAL"
+        created_at = datetime.now()
+
+        # Report inicial si subiremos al servidor
+        if want_server:
+            self._report_upload(server_url,
+                                license_str=license_str,
+                                backup_name=backup_filename,
+                                stage="starting",
+                                percent=0,
+                                message="Backup iniciado",
+                                created_at=created_at)
+
+        self.is_running = True
+        if self.start_btn:
+            self.start_btn.configure(state="disabled")
+        self._set_status("Iniciando backup…")
+        self._set_progress_percent(0)
+        self._after_change_config()
+        self._start_timer()
+
+        def task():
+            db_dump_path = None
+            try:
+                # 0) Dump MariaDB (si aplica) — CONSISTENTE para InnoDB
+                if self.cfg.is_lab and self.mariadb_enable_var.get():
+                    self.after(0, self._set_status, "Ejecutando mysqldump (tekpro)…")
+                    db_dump_path = (Path.cwd() / "tmp") / DB_DUMP_FILENAME
+                    ok = self._run_mariadb_dump(db_dump_path)
+                    if ok:
+                        self.after(0, self._set_status, f"Dump MariaDB creado: {db_dump_path}")
+                    else:
+                        self.after(0, self._set_status, "⚠️ No se pudo crear el dump de MariaDB. Continuando sin DB…")
+                        db_dump_path = None
+
+                # 1) Comprimir carpeta en ZIP cifrado (staging) — reportar progreso de compresión
+                def _on_zip_progress(pct: int):
+                    self.after(0, self._set_progress_percent, pct)
+                    if want_server:
+                        self._report_upload(server_url,
+                                            license_str=license_str,
+                                            backup_name=backup_filename,
+                                            stage="compressing",
+                                            percent=int(pct),
+                                            message="Comprimiendo datos",
+                                            created_at=created_at)
+
+                self._report_upload(server_url,
+                                    license_str=license_str,
+                                    backup_name=backup_filename,
+                                    stage="compressing",
+                                    percent=0,
+                                    message="Iniciando compresión",
+                                    created_at=created_at) if want_server else None
+
+                self._zip_folder_encrypted(
+                    self.selected_folder,
+                    staging_zip,
+                    exclude_subdirs=list(exclude_names) if exclude_names else None,
+                    password=ZIP_PASSWORD,
+                    progress_cb=_on_zip_progress,
+                    status_cb=lambda t: self.after(0, self._set_status, t),
+                )
+
+                # 1.1) Anexar dump al ZIP cifrado
+                if db_dump_path and db_dump_path.exists():
+                    try:
+                        import pyzipper, zipfile as _zip
+                        arcname = f"db/{DB_DUMP_FILENAME}"
+                        with pyzipper.AESZipFile(
+                            str(staging_zip), mode="a",
+                            compression=_zip.ZIP_DEFLATED,
+                            encryption=pyzipper.WZ_AES
+                        ) as zf:
+                            zf.pwd = ZIP_PASSWORD.encode("utf-8")
+                            zf.write(str(db_dump_path), arcname=arcname)
+                        self.after(0, self._set_status, f"Dump MariaDB añadido al ZIP en: {arcname}")
+                    except Exception as e:
+                        self.after(0, self._set_status, f"⚠️ No se pudo anexar el dump al ZIP: {e}")
+
+                # 2) Copia local + retención
+                if want_local and local_dir and local_path:
+                    try:
+                        shutil.copy2(staging_zip, local_path)
+                        self.after(0, self._set_status, f"Copia local creada: {local_path}")
+                        self.after(0, self.local_copy_label.configure, {"text": str(local_path)})
+                        # Mantener solo 3 backups (borrar el más viejo si excede)
+                        self._enforce_retention_by_count(local_dir, keep=3)
+                    except Exception as e:
+                        self.after(0, self._set_status, f"✖ Error copiando a destino local: {e}")
+
+                # 3) Envío al servidor (antes de borrar staging)
+                upload_ok = True
+                if want_server:
+                    try:
+                        print(f"[UPLOAD:START] Enviando '{staging_zip}' a {server_url}/api/upload como '{backup_filename}'")
+                        self.after(0, self._set_status, "Enviando backup al servidor…")
+                        # Avisar que está listo para subir
+                        self._report_upload(server_url,
+                                            license_str=license_str,
+                                            backup_name=backup_filename,
+                                            stage="ready",
+                                            percent=0,
+                                            message="Archivo listo para subir",
+                                            created_at=created_at)
+                        try:
+                            from services.uploader import upload_backup  # usa chunks + reanudación
+                        except Exception as ie:
+                            raise RuntimeError(f"No se pudo importar services.uploader: {ie}")
+
+                        # Hook de progreso de subida (si tu uploader ya reporta, puedes omitir)
+                        ok, info = upload_backup(
+                            file_path=str(staging_zip),
+                            server_url=server_url,
+                            license_str=license_str,
+                            backup_name=backup_filename,
+                            created_at=created_at,
+                            headers=getattr(self.cfg, "server_headers", None),
+                            timeout=getattr(self.cfg, "server_timeout", 120),
+                        )
+
+                        upload_ok = bool(ok)
+                        if ok:
+                            print(f"[UPLOAD:DONE] {info}")
+                            self._report_upload(server_url,
+                                                license_str=license_str,
+                                                backup_name=backup_filename,
+                                                stage="success",
+                                                percent=100,
+                                                message="Backup subido correctamente",
+                                                created_at=created_at)
+                            self.after(0, self._set_status, "✔ Backup enviado al servidor.")
+                        else:
+                            print(f"[UPLOAD:ERROR] {info}")
+                            self._report_upload(server_url,
+                                                license_str=license_str,
+                                                backup_name=backup_filename,
+                                                stage="failed",
+                                                percent=0,
+                                                message=str(info),
+                                                created_at=created_at)
+                            self.after(0, self._set_status, f"⚠️ Error enviando al servidor: {info}")
+                    except Exception as e:
+                        upload_ok = False
+                        print(f"[UPLOAD:EXCEPTION] {e}")
+                        self._report_upload(server_url,
+                                            license_str=license_str,
+                                            backup_name=backup_filename,
+                                            stage="failed",
+                                            percent=0,
+                                            message=str(e),
+                                            created_at=created_at)
+                        self.after(0, self._set_status, f"✖ Fallo de subida: {e}")
+
+                # 4) Limpieza del ZIP de staging
+                try:
+                    if not want_server or upload_ok:
+                        # si no había que subir, o la subida fue OK → eliminamos staging
+                        staging_zip.unlink(missing_ok=True)
+                    else:
+                        # si falló, dejamos el archivo para reintentos y avisamos
+                        self.after(0, self._set_status, f"ZIP temporal conservado para reintento: {staging_zip}")
+                    # Limpieza dump temporal
+                    try:
+                        if db_dump_path and db_dump_path.exists():
+                            db_dump_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+
+                self.after(0, self._set_status, "✔ Backup completado.")
+                self.after(0, self._set_progress_percent, 100)
+
+            except Exception as e:
+                # Errores del proceso de backup
+                try:
+                    self.after(0, self._set_status, f"✖ Error: {e}")
+                    print(f"[BACKUP:ERROR] {e}")
+                    from tkinter import messagebox
+                    messagebox.showerror("Error en backup", str(e))
+                except Exception:
+                    pass
+            finally:
+                # Actualizar próxima ejecución persistida post-corrida
+                try:
+                    new_nxt = self.scheduler.next_run()
+                    self.cfg.next_run_at = new_nxt.isoformat() if new_nxt else None
+                    self.cfg.save()
+                except Exception:
+                    pass
+                self.after(0, self._stop_timer)
+                self.after(0, self._unlock_ui)
+                self.after(0, self._refresh_next_run_label)
+
+        threading.Thread(target=task, daemon=True).start()
+
+    # -------- Helpers UI / Timer --------
+    def _start_timer(self):
+        self._task_start_ts = time.time()
+        self._tick_timer()
+
+    def _tick_timer(self):
+        if self._task_start_ts is None:
+            return
+        elapsed = int(time.time() - self._task_start_ts)
+        mm, ss = divmod(elapsed, 60)
+        hh, mm = divmod(mm, 60)
+        if hh > 0:
+            txt = f"{hh:02d}:{mm:02d}:{ss:02d}"
+        else:
+            txt = f"{mm:02d}:{ss:02d}"
+        self.elapsed_label.configure(text=txt)
+        self._timer_id = self.after(1000, self._tick_timer)
+
+    def _stop_timer(self):
+        self._task_start_ts = None
+        if self._timer_id:
+            try: self.after_cancel(self._timer_id)
+            except Exception: pass
+            self._timer_id = None
+
+    def _unlock_ui(self):
+        self.is_running = False
+        if self.start_btn:
+            self.start_btn.configure(state="normal" if self.selected_folder else "disabled")
+
+    def _set_progress_percent(self, percent: int):
+        percent = max(0, min(100, int(percent)))
+        if self.progress: self.progress.set(percent / 100)
+        if self.percent_label: self.percent_label.configure(text=f"{percent}%")
+
+    def _set_status(self, text: str):
+        if self.status_label:
+            self.status_label.configure(text=text)
+
+    def open_backups_dir(self):
+        from core.config import appdata_dir
+        dest = (self.local_dest_entry.get() or "").strip() if self.use_local_var.get() else str(appdata_dir() / "backups")
+        path = Path(dest)
+        path.mkdir(parents=True, exist_ok=True)
+        os.startfile(str(path))
+
+    # -------- Bandeja / Ventana --------
+    def _on_close(self):
+        if self.cfg.minimize_to_tray:
+            self.withdraw()
+        else:
+            self._quit_app()
+
+    def _show_window(self):
+        try:
+            self.deiconify()
+            self.after(50, self.lift)
+        except Exception:
+            pass
+
+    def _quit_app(self):
+        try:
+            if self.tray: self.tray.stop()
+        except Exception:
+            pass
+        try:
+            self.scheduler.shutdown()
+        except Exception:
+            pass
+        self.destroy()
+
+    # ---------- utilidades UI ----------
+    def _update_license_badge(self):
+        if not self.license_badge: return
+        if self.cfg.is_lab:
+            lic = self.cfg.lab_license or "—"
+            self.license_badge.configure(text=f"Licencia: {lic}",
+                                         fg_color=Theme.SUCCESS_BG, text_color=Theme.SUCCESS_TEXT)
+        else:
+            self.license_badge.configure(text="Licencia: —",
+                                         fg_color=Theme.BADGE_BG, text_color=Theme.BADGE_TEXT)
+
+    def _apply_config_to_main_ui(self):
+        if self.selected_folder and self.selected_folder.exists():
+            if self.folder_entry:
+                self.folder_entry.delete(0, "end"); self.folder_entry.insert(0, str(self.selected_folder))
+            if self.path_label:
+                self.path_label.configure(text=str(self.selected_folder))
+        else:
+            if self.path_label:
+                self.path_label.configure(text="— Sin carpeta seleccionada —")
+
+        from core.config import appdata_dir
+        default_local = self.cfg.local_dest or str(appdata_dir() / "backups")
+        if self.local_dest_entry:
+            self.local_dest_entry.delete(0, "end"); self.local_dest_entry.insert(0, default_local)
+
+        self._update_license_badge()
+        self._toggle_local_ui()
+        if self.start_btn:
+            self.start_btn.configure(state="normal" if (self.selected_folder and self.selected_folder.exists()) else "disabled")
+
+        self._refresh_lab_filters_visibility()
+        self._refresh_lab_db_visibility()
+        if self.cfg.is_lab:
+            self._populate_exclude_list()
+
+    # ---------- Filtros lab ----------
+    def _refresh_lab_filters_visibility(self):
+        if self.cfg.is_lab:
+            self.lab_filters_block.grid()
+        else:
+            self.lab_filters_block.grid_remove()
+
+        if self.backup_all_var.get():
+            self.exclude_list_frame.grid_remove()
+        else:
+            self.exclude_list_frame.grid()
+
+    def _on_toggle_backup_all(self):
+        self._refresh_lab_filters_visibility()
+        self._after_change_config()
+
+    def _populate_exclude_list(self):
+        for w in list(self.exclude_list_frame.children.values()):
+            w.destroy()
+        self.exclude_vars.clear()
+
+        if not self.selected_folder or not self.selected_folder.exists():
+            return
+
+        try:
+            subdirs = [p.name for p in self.selected_folder.iterdir() if p.is_dir()]
+        except Exception:
+            subdirs = []
+
+        subdirs.sort(key=str.lower)
+        pre_excluded = set(getattr(self.cfg, "last_excluded_subdirs", []) or [])
+
+        if not subdirs:
+            ctk.CTkLabel(self.exclude_list_frame, text="(No hay subcarpetas)", text_color=Theme.SUBTEXT)\
+                .grid(row=0, column=0, sticky="w", padx=12, pady=10)
+            return
+
+        for i, name in enumerate(subdirs):
+            var = ctk.BooleanVar(value=name in pre_excluded)
+            self.exclude_vars[name] = var
+            cb = ctk.CTkCheckBox(
+                self.exclude_list_frame,
+                text=f"Excluir: {name}",
+                variable=var,
+                text_color=Theme.TEXT,
+                command=self._after_change_config
+            )
+            cb.grid(row=i, column=0, sticky="w", padx=12, pady=(6 if i else 10))
+
+        self._refresh_lab_filters_visibility()
+
+    def _exclude_all(self):
+        for v in self.exclude_vars.values():
+            v.set(True)
+        self._after_change_config()
+
+    def _clear_exclusions(self):
+        for v in self.exclude_vars.values():
+            v.set(False)
+        self._after_change_config()
+
+    def _current_excluded_names(self) -> list[str]:
+        out = []
+        for name, var in self.exclude_vars.items():
+            try:
+                if bool(var.get()):
+                    out.append(name)
+            except Exception:
+                pass
+        return out
+
+    # ---------- MariaDB helpers ----------
+    def _refresh_lab_db_visibility(self):
+        if self.cfg.is_lab:
+            self.lab_db_block.grid()
+        else:
+            self.lab_db_block.grid_remove()
+
+        # Habilita/Deshabilita inputs de ruta
+        state = "normal" if self.mariadb_enable_var.get() else "disabled"
+        if self.mariadb_path_entry:
+            self.mariadb_path_entry.configure(state=state)
+        if self.mariadb_browse_btn:
+            self.mariadb_browse_btn.configure(state=state)
+
+    def _on_toggle_mariadb(self):
+        self._refresh_lab_db_visibility()
+        self._after_change_config()
+
+    def _browse_mariadb_bin(self):
+        d = filedialog.askdirectory(title="Selecciona la carpeta 'bin' de MariaDB (contiene mysqldump.exe)")
+        if d:
+            self.mariadb_path_entry.delete(0, "end")
+            self.mariadb_path_entry.insert(0, d)
+            self._after_change_config()
+
+    def _detect_mariadb_bin(self) -> Path | None:
+        # Intento directo
+        default = Path(r"C:\Program Files") / "MariaDB 11.6" / "bin"
+        if (default / "mysqldump.exe").exists():
+            return default
+        # Buscar otras instalaciones MariaDB en Program Files
+        pf = Path(r"C:\Program Files")
+        try:
+            for p in pf.glob("MariaDB*"):
+                candidate = p / "bin"
+                if (candidate / "mysqldump.exe").exists():
+                    return candidate
+        except Exception:
+            pass
+        return None
+
+    def _run_mariadb_dump(self, out_path: Path) -> bool:
+        """
+        Ejecuta mysqldump para la BD 'tekpro' con credenciales de AppConfig y guarda en out_path.
+        Usa snapshot consistente para InnoDB (sin bloquear escrituras).
+        """
+        print("\n=== INICIANDO BACKUP DE MARIADB ===")
+        print(f"Ruta de salida: {out_path}")
+        
+        # Ruta a mysqldump
+        bin_dir_text = (self.mariadb_path_entry.get() or "").strip() if self.mariadb_path_entry else ""
+        bin_dir = Path(bin_dir_text) if bin_dir_text else None
+        
+        print(f"Buscando mysqldump.exe en: {bin_dir}")
+        if not bin_dir or not (bin_dir / "mysqldump.exe").exists():
+            print("mysqldump.exe no encontrado, buscando instalación automática...")
+            bin_dir = self._detect_mariadb_bin()
+            
+        if not bin_dir or not (bin_dir / "mysqldump.exe").exists():
+            error_msg = "⚠️ No se encontró mysqldump.exe. Verifica la ruta de MariaDB."
+            print(f"[ERROR] {error_msg}")
+            print("Busca manualmente la ubicación de mysqldump.exe (normalmente en 'C:\\Program Files\\MariaDB\\[versión]\\bin')")
+            self.after(0, self._set_status, error_msg)
+            return False
+            
+        print(f"✅ mysqldump encontrado en: {bin_dir}")
+
+        # Verificar si el servicio de MariaDB está en ejecución
+        print("\n=== VERIFICANDO SERVICIO MARIADB ===")
+        print("Buscando servicios de MariaDB...")
+        
+        # Primero, listar todos los servicios para ver los nombres exactos
+        try:
+            print("\nListando todos los servicios para buscar MariaDB...")
+            all_services = subprocess.run(
+                ["sc", "query", "type=", "service", "state=", "all"],
+                capture_output=True,
+                text=True,
+                creationflags=subprocess.CREATE_NO_WINDOW
+            )
+            
+            # Buscar servicios que contengan 'mariadb' o 'mysql' en el nombre
+            mariadb_services = [line for line in all_services.stdout.split('\n') 
+                              if any(term in line.lower() for term in ['mariadb', 'mysql'])]
+            
+            if not mariadb_services:
+                print("❌ No se encontraron servicios de MariaDB/MySQL")
+                print("Por favor verifica que MariaDB esté instalado correctamente")
+                self.after(0, self._set_status, "❌ No se encontró el servicio de MariaDB")
+                return False
+                
+            print("\nServicios de MariaDB/MySQL encontrados:")
+            for svc in mariadb_services:
+                print(f"- {svc.strip()}")
+            
+            # Intentar con los nombres de servicio comunes
+            possible_service_names = ['MariaDB', 'MySQL80', 'MySQL57', 'MySQL']
+            service_running = False
+            
+            for service_name in possible_service_names:
+                print(f"\nVerificando servicio: {service_name}")
+                try:
+                    service_check = subprocess.run(
+                        ["sc", "query", service_name],
+                        capture_output=True,
+                        text=True,
+                        creationflags=subprocess.CREATE_NO_WINDOW
+                    )
+                    
+                    print(f"Código de salida: {service_check.returncode}")
+                    print("Salida del comando:")
+                    print(service_check.stdout)
+                    
+                    if service_check.returncode == 0 and "RUNNING" in service_check.stdout:
+                        print(f"✅ Servicio {service_name} está en ejecución")
+                        service_running = True
+                        break
+                        
+                except Exception as e:
+                    print(f"Error al verificar el servicio {service_name}: {str(e)}")
+            
+            if not service_running:
+                error_msg = "⚠️ No se pudo encontrar un servicio de MariaDB/MySQL en ejecución"
+                print(f"[ERROR] {error_msg}")
+                print("\nPor favor verifica que:")
+                print("1. MariaDB/MySQL esté instalado correctamente")
+                print("2. El servicio de MariaDB/MySQL esté en ejecución")
+                print("3. Verifica el nombre exacto del servicio en 'services.msc'")
+                print("   (los nombres comunes son: MariaDB, MySQL80, MySQL57, MySQL)")
+                self.after(0, self._set_status, error_msg)
+                return False
+            
+        except Exception as e:
+            error_msg = f"Error al verificar el servicio MariaDB: {str(e)}"
+            print(f"[ERROR] {error_msg}")
+            print("Posibles causas:")
+            print("- El servicio MariaDB no está instalado")
+            print("- No hay permisos para consultar los servicios")
+            self.after(0, self._set_status, error_msg)
+            return False
+
+        # Crear el directorio de salida si no existe
+        print("\n=== CONFIGURACIÓN DE CONEXIÓN A LA BASE DE DATOS ===")
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Directorio de salida: {out_path.parent} (creado: {out_path.parent.exists()})")
+
+        # Configuración de conexión (LEE DESDE AppConfig)
+        db_config = {
+            'host': getattr(self.cfg, 'db_host', '127.0.0.1'),
+            'port': str(getattr(self.cfg, 'db_port', 3306)),
+            'user': getattr(self.cfg, 'db_user', 'root'),
+            'database': getattr(self.cfg, 'db_name', 'tekpro'),
+            'password': getattr(self.cfg, 'db_password', ''),
+        }
+        
+        # Verificar si podemos conectar a MySQL/MariaDB (opcional)
+        test_client = bin_dir / "mysql.exe"
+        if not test_client.exists():
+            test_client = bin_dir / "mariadb.exe"
+
+        if test_client.exists():
+            print("\n=== PRUEBA DE CONEXIÓN A MYSQL/MARIADB ===")
+            test_cmd = [
+                str(test_client),
+                f"--host={db_config['host']}",
+                f"--port={db_config['port']}",
+                f"--user={db_config['user']}",
+                f"--password={db_config['password']}",
+                "-e",
+                "SELECT VERSION(), DATABASE(), USER(), CURRENT_USER();"
+            ]
+            
+            try:
+                print("\nEjecutando prueba de conexión a MySQL/MariaDB...")
+                test_result = subprocess.run(
+                    test_cmd,
+                    capture_output=True,
+                    text=True,
+                    creationflags=subprocess.CREATE_NO_WINDOW
+                )
+                
+                if test_result.returncode == 0:
+                    print("✅ Prueba de conexión exitosa")
+                    print("Información del servidor:")
+                    print(test_result.stdout)
+                else:
+                    print("❌ Error en la prueba de conexión (continuará el dump de todas formas):")
+                    print(f"Código de salida: {test_result.returncode}")
+                    print("Mensaje de error:")
+                    print(test_result.stderr or test_result.stdout)
+                    
+            except Exception as e:
+                print(f"⚠️ Error al ejecutar la prueba de conexión (omitido): {str(e)}")
+
+        # Si llegamos aquí, proceder con el dump
+        print("\n=== EJECUTANDO MYSQLDUMP ===")
+        cmd = [
+            str(bin_dir / "mysqldump.exe"),
+            f"--host={db_config['host']}",
+            f"--port={db_config['port']}",
+            f"--user={db_config['user']}",
+            f"--password={db_config['password']}",
+            "--single-transaction",  # snapshot consistente (InnoDB)
+            "--quick",               # stream por filas (menos RAM)
+            "--routines",
+            "--triggers",
+            "--events",
+            "--default-character-set=utf8mb4",
+            "--result-file=" + str(out_path),
+            "--databases", db_config['database']
+        ]
+
+        # Mostrar comando sin contraseña para seguridad
+        safe_cmd = ' '.join([arg if not arg.startswith('--password') else '--password=***' for arg in cmd])
+        print(f"Comando: {safe_cmd}")
+        print(f"Ruta completa de salida: {out_path.absolute()}")
+        print("\nIniciando copia de seguridad de la base de datos...")
+
+        try:
+            # Primero intentamos con la contraseña en el comando
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW
+            )
+
+            if proc.returncode != 0:
+                # Si falla, reintenta sin contraseña por si usa .my.cnf
+                cmd_no_pwd = [a for a in cmd if not a.startswith("--password=")]
+                proc = subprocess.run(
+                    cmd_no_pwd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    check=False,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    timeout=30
+                )
+
+            # Verificar el resultado
+            if proc.returncode == 0:
+                print(f"[MariaDB] Backup completado exitosamente en {out_path}")
+                return True
+            else:
+                error_msg = (proc.stderr or proc.stdout or "").strip()
+                print(f"[MariaDB] Error en mysqldump (código {proc.returncode}): {error_msg}")
+                
+                # Mensajes de error más amigables
+                if "Access denied" in error_msg:
+                    error_msg = "Acceso denegado a la base de datos. Verifica el usuario y contraseña."
+                elif "Can't connect to MySQL server" in error_msg:
+                    error_msg = "No se puede conectar al servidor MariaDB. Asegúrate de que el servicio esté en ejecución."
+                elif "Unknown database" in error_msg:
+                    error_msg = "La base de datos configurada no existe."
+                
+                self.after(0, self._set_status, f"✖ Error en backup de MariaDB: {error_msg}")
+                return False
+                
+        except subprocess.TimeoutExpired:
+            error_msg = "Tiempo de espera agotado al intentar hacer el backup de MariaDB."
+            print(f"[MariaDB] {error_msg}")
+            self.after(0, self._set_status, f"✖ {error_msg}")
+            return False
+            
+        except Exception as e:
+            error_msg = f"Error inesperado: {str(e)}"
+            print(f"[MariaDB] {error_msg}")
+            self.after(0, self._set_status, f"✖ {error_msg}")
+            return False
+
+    # ---------- Auto wrap helper ----------
+    def _bind_auto_wrap(self, label: ctk.CTkLabel, container: ctk.CTkFrame, pad: int = 40):
+        """Actualiza wraplength del label al ancho disponible del container."""
+        def _on_resize(event):
+            try:
+                new_len = max(200, event.width - pad)
+                label.configure(wraplength=new_len)
+            except Exception:
+                pass
+        container.bind("<Configure>", _on_resize)
